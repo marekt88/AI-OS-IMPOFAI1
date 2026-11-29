@@ -42,6 +42,8 @@ export function transition(prev, cur, has = {}) {
   const b = IDX[cur];
   if (b < a) return { kind: "return" };
   if (b - a !== 1) return { kind: "invalid" };
+  // foolproof (Marek 2026-11-29: cards were dragged to Ozvučenie/Hotové before their video existed)
+  if (cur === "Ozvučenie" && !has.video) return { kind: "no_video" };
   // Marek 2026-11-26: picking an idea = moving it to Video; without a script it is written first, then the video
   if (cur === "Video" && !has.script) return { kind: "script_then_video" };
   return { kind: "job", job: JOB_OF[cur] };
@@ -69,6 +71,14 @@ export function humanComments(items, { ownAgentNames = [], afterId = null } = {}
     start = i >= 0 ? i + 1 : list.length; // unknown cursor: treat everything as already seen
   }
   return list.slice(start).filter((e) => e.actor_type === "user" || (e.actor_type === "agent" && !ownAgentNames.includes(e.agent_name)));
+}
+
+/** Where a card that skipped production belongs (it sits in Naplánované/Publikované without a final). */
+export function backStage(has) {
+  if (has.final) return null;
+  if (has.video) return "Ozvučenie";
+  if (has.script) return "Video";
+  return "Nápad";
 }
 
 /** What a task already has, from its attachment names. */

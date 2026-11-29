@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { hasSecret, pmTool } from "../../runner/pm.mjs";
 import { spawnProcess } from "../../runner/spawn.mjs";
 import { isDry, readJson, ROOT, writeJson } from "../_lib/zdroje.mjs";
-import { artifacts, commentJob, humanComments, LEGACY_STAGE, resourceGate, stageOf, STAGES, transition } from "./lib.mjs";
+import { artifacts, backStage, commentJob, humanComments, LEGACY_STAGE, resourceGate, stageOf, STAGES, transition } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const dry = isDry();
@@ -156,6 +156,30 @@ for (let offset = 0; ; ) {
   if (!page.has_more || !page.next_offset) break;
   offset = page.next_offset;
 }
+// foolproof: a card the pipeline knows that sits in Naplánované/Publikované without a final goes back where it belongs
+const POST_STAGES = ["Naplánované", "Publikované"];
+const posted = await pm("pm_list_tasks", { task_list: cfg.kanban_list, custom_status: POST_STAGES, limit: 100 });
+for (const t of posted.items ?? []) {
+  const st = readJson(stateFile(t.key), null);
+  if (!st?.stage) continue; // never in the pipeline (older or manual cards)
+  const has = artifacts((await pm("pm_get_task", { task: t.key })).attachments);
+  const back = backStage(has);
+  if (!back) continue;
+  log.push(`${t.key}: ${t.custom_status?.name} without a final -> ${back}`);
+  if (!dry) {
+    await pm("pm_add_task_comment", { task: t.key, body: `**Karta nemôže byť v ${t.custom_status?.name}, finálne video ešte neexistuje.** Vrátená do ${back}${back === "Video" ? ", video sa spustí" : back === "Ozvučenie" ? ", ozvučenie sa spustí" : ""}. Publikuje sa až z Hotové → Naplánované s hotovým finálom.` });
+    await pm("pm_update_task_status", { task: t.key, custom_status: back });
+  }
+  st.stage = back;
+  st.job = null;
+  st.pending = back === "Video" ? "VIDEO_JOB" : back === "Ozvučenie" ? "AUDIO_JOB" : null;
+  if (back === "Video" && !has.script) st.needScript = true;
+  if (!dry) {
+    if (st.pending) await agentRun(t.key, "queued");
+    writeJson(stateFile(t.key), st);
+  }
+}
+
 for (const t of tasks) {
   const key = t.key;
   const cur = stageOf(t);
@@ -192,6 +216,18 @@ for (const t of tasks) {
       ? "**Scenár sa ešte píše.** Karta je späť v Nápade, presuň ju do Video, keď bude scenár hotový."
       : "**Chýba scenár.** Karta je späť v Nápade. Napíš do karty komentár (napr. „scenár“) a scenár sa napíše; potom ju presuň do Video.");
     await moveTo(key, "Nápad");
+  } else if (tr.kind === "no_video") {
+    const making = st.pending === "VIDEO_JOB" || (jobBusy(st) && /VIDEO/.test(st.job.kind));
+    await comment(key, st, `E_NOVIDEO:${nowIso.slice(0, 13)}`, making
+      ? "**Video sa ešte robí.** Ozvučenie ide až po ňom, karta je späť vo Video. Keď bude video hotové, príde sem komentár a kartu presunieš ďalej."
+      : "**Video ešte neexistuje.** Ozvučenie ide až po videu, karta je späť vo Video a video sa spustí.");
+    await moveTo(key, "Video");
+    if (!making) {
+      st.pending = "VIDEO_JOB";
+      if (!has.script) st.needScript = true;
+      await agentRun(key, "queued");
+    }
+    st.stage = "Video";
   } else if (tr.kind === "invalid") {
     await comment(key, st, `E_STAGE:${st.stage}->${cur}`, `**E_STAGE:** z ${st.stage} rovno do ${cur} sa nedá, etapy idú po jednej. Karta je späť v ${st.stage}.`);
     await moveTo(key, st.stage);
@@ -317,7 +353,10 @@ for (const t of tasks) {
   }
   if (st.pending && !jobBusy(st) && (st.pending !== "VIDEO_JOB" || has.script)) {
     const g = gate(st.pending);
-    if (!g.ok) await comment(key, st, `${st.pending}:${g.code}:${g.why}`, `**${st.pending === "VIDEO_JOB" ? "Video" : st.pending} čaká v poradí (${g.code}):** ${g.why}. Spustí sa samo.`);
+    if (!g.ok) {
+      await comment(key, st, `${st.pending}:${g.code}:${g.why}`, `**${st.pending === "VIDEO_JOB" ? "Video" : st.pending} čaká v poradí (${g.code}):** ${g.why}. Spustí sa samo.`);
+      if (t.agent_run_status !== "queued") await agentRun(key, "queued"); // "v poradí", not "na kontrolu"
+    }
     if (g.ok) {
       start(key, st, st.pending, { mode: "new", task: key, stage: cur });
       await agentRun(key, "running");

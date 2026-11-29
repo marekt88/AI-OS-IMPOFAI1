@@ -1,7 +1,7 @@
 // node --test processes/content-pipeline/lib.test.mjs (no network)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { artifacts, commentJob, humanComments, resourceGate, stageOf, transition } from "./lib.mjs";
+import { artifacts, backStage, commentJob, humanComments, resourceGate, stageOf, transition } from "./lib.mjs";
 
 test("stageOf: custom status of the list", () => {
   assert.equal(stageOf({ custom_status: { name: "Video" } }), "Video");
@@ -18,7 +18,7 @@ test("transition", () => {
   assert.equal(transition("Nápad", "Nápad").kind, "none");
   assert.deepEqual(transition("Nápad", "Video", { script: true }), { kind: "job", job: "VIDEO_JOB" });
   assert.equal(transition("Nápad", "Video", { script: false }).kind, "script_then_video");
-  assert.deepEqual(transition("Video", "Ozvučenie"), { kind: "job", job: "AUDIO_JOB" });
+  assert.deepEqual(transition("Video", "Ozvučenie", { video: true }), { kind: "job", job: "AUDIO_JOB" });
   assert.deepEqual(transition("Ozvučenie", "Hotové"), { kind: "job", job: "FINALIZE" });
   assert.equal(transition("Hotové", "Ozvučenie").kind, "return");
   assert.equal(transition("Video", "Nápad").kind, "return");
@@ -58,4 +58,13 @@ test("resourceGate", () => {
   assert.equal(resourceGate({ diskFreeGb: 23, memAvailableMb: 5000, swapFreeMb: 3800 }).ok, true);
   assert.equal(resourceGate({ diskFreeGb: 1.9, memAvailableMb: 5000, swapFreeMb: 3800 }).code, "E_DISK");
   assert.equal(resourceGate({ diskFreeGb: 20, memAvailableMb: 2500, swapFreeMb: 3800 }).code, "E_RAM");
+});
+
+test("foolproof: no audio without a video, no publishing without a final", () => {
+  assert.equal(transition("Video", "Ozvučenie", { script: true }).kind, "no_video");
+  assert.deepEqual(transition("Video", "Ozvučenie", { script: true, video: true }), { kind: "job", job: "AUDIO_JOB" });
+  assert.equal(backStage({ script: true }), "Video");
+  assert.equal(backStage({ script: true, video: true }), "Ozvučenie");
+  assert.equal(backStage({ script: true, video: true, final: true }), null);
+  assert.equal(backStage({}), "Nápad");
 });
