@@ -73,6 +73,18 @@ export function humanComments(items, { ownAgentNames = [], afterId = null } = {}
   return list.slice(start).filter((e) => e.actor_type === "user" || (e.actor_type === "agent" && !ownAgentNames.includes(e.agent_name)));
 }
 
+/**
+ * Automatic production (Socials switch, Marek 2026-11-30): the next column of an automatic card, or null.
+ * `canPick` = no other automatic idea in production and none picked in this tick.
+ */
+export function autoNext({ cur, stage, has = {}, runStatus = null, canPick = false }) {
+  if (cur !== stage) return null; // a move is still being processed
+  if (cur === "Nápad") return !has.script && !runStatus && canPick ? "Video" : null;
+  if (cur === "Video") return has.video && runStatus === "needs_review" ? "Ozvučenie" : null;
+  if (cur === "Ozvučenie") return has.final && runStatus === "needs_review" ? "Hotové" : null;
+  return null; // Hotové → Naplánované happens right after FINALIZE
+}
+
 /** Where a card that skipped production belongs (it sits in Naplánované/Publikované without a final). */
 export function backStage(has) {
   if (has.final) return null;

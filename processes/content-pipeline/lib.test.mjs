@@ -1,7 +1,7 @@
 // node --test processes/content-pipeline/lib.test.mjs (no network)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { artifacts, backStage, commentJob, humanComments, resourceGate, stageOf, transition } from "./lib.mjs";
+import { artifacts, autoNext, backStage, commentJob, humanComments, resourceGate, stageOf, transition } from "./lib.mjs";
 
 test("stageOf: custom status of the list", () => {
   assert.equal(stageOf({ custom_status: { name: "Video" } }), "Video");
@@ -67,4 +67,15 @@ test("foolproof: no audio without a video, no publishing without a final", () =>
   assert.equal(backStage({ script: true, video: true }), "Ozvučenie");
   assert.equal(backStage({ script: true, video: true, final: true }), null);
   assert.equal(backStage({}), "Nápad");
+});
+
+test("automatic production moves a card on only when its step is done", () => {
+  assert.equal(autoNext({ cur: "Nápad", stage: "Nápad", canPick: true }), "Video");
+  assert.equal(autoNext({ cur: "Nápad", stage: "Nápad", canPick: false }), null);
+  assert.equal(autoNext({ cur: "Nápad", stage: "Nápad", has: { script: true }, canPick: true }), null);
+  assert.equal(autoNext({ cur: "Video", stage: "Video", has: { script: true }, runStatus: "needs_review" }), null); // script done, no video yet
+  assert.equal(autoNext({ cur: "Video", stage: "Video", has: { video: true }, runStatus: "running" }), null);
+  assert.equal(autoNext({ cur: "Video", stage: "Video", has: { video: true }, runStatus: "needs_review" }), "Ozvučenie");
+  assert.equal(autoNext({ cur: "Ozvučenie", stage: "Ozvučenie", has: { video: true, final: true }, runStatus: "needs_review" }), "Hotové");
+  assert.equal(autoNext({ cur: "Video", stage: "Nápad", has: { video: true }, runStatus: "needs_review" }), null);
 });

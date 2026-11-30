@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { hasSecret, pmTool } from "../../runner/pm.mjs";
 import { spawnProcess } from "../../runner/spawn.mjs";
 import { isDry, readJson, ROOT, writeJson } from "../_lib/zdroje.mjs";
-import { artifacts, backStage, commentJob, humanComments, LEGACY_STAGE, resourceGate, stageOf, STAGES, transition } from "./lib.mjs";
+import { artifacts, autoNext, backStage, commentJob, humanComments, LEGACY_STAGE, resourceGate, stageOf, STAGES, transition } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const dry = isDry();
@@ -148,6 +148,30 @@ async function finalize(key) {
   return { ok: true, id: final.id, name: final.file_name, duration: m.durationSec, url: `https://kapsa.impofai.com/api/v1/attachments/${final.id}/download` };
 }
 
+// ---------- automatic production (Socials → Obsah → "Automatická výroba videí", Marek 2026-11-30) ----------
+// On: every idea created after the switch went on is moved on by the pipeline itself: Nápad → Video (script + video)
+// → Ozvučenie (voice) → Hotové (FINALIZE) → Naplánované (the Socials planner schedules and posts it). One idea is
+// produced at a time. Off (default) or older ideas: a person moves the cards.
+let auto = { on: false, since: null };
+try {
+  const a = await pm("pm_get_content_automation", { response_format: "json" });
+  auto = { on: a?.auto_produce === true, since: a?.auto_produce_since ?? null };
+} catch (e) {
+  log.push(`automation switch unreadable: ${String(e.message).slice(0, 100)}`);
+}
+const isAutoCard = (t) => auto.on && !!auto.since && Date.parse(t.created_at) >= Date.parse(auto.since);
+let autoPicked = false;
+async function autoMove(task, stage, why) {
+  try {
+    await moveTo(task, stage);
+    if (!dry) await pm("pm_add_task_comment", { task, body: `**Automatická výroba:** ${why} → ${stage}.` });
+    return true;
+  } catch (e) {
+    log.push(`${task}: auto move to ${stage} refused: ${String(e.message).slice(0, 160)}`);
+    return false;
+  }
+}
+
 // ---------- main ----------
 const tasks = [];
 for (let offset = 0; ; ) {
@@ -180,6 +204,8 @@ for (const t of posted.items ?? []) {
   }
 }
 
+// an automatic idea is in production while it sits in Video or Ozvučenie (one at a time)
+const producing = () => tasks.some((x) => ["Video", "Ozvučenie"].includes(stageOf(x)) && isAutoCard(x) && x.agent_run_status !== "failed");
 for (const t of tasks) {
   const key = t.key;
   const cur = stageOf(t);
@@ -199,7 +225,7 @@ for (const t of tasks) {
   const fresh = humanComments(items, { ownAgentNames: [me], afterId: st.cursor === "start" ? null : st.cursor });
 
   // attachments only when needed (an idea in Nápad without news is skipped cheaply; ~50 ideas every 5 min)
-  const quiet = cur === "Nápad" && st.stage === "Nápad" && !fresh.length && t.agent_run_status !== "queued" && !(st.job && !st.job.done);
+  const quiet = cur === "Nápad" && st.stage === "Nápad" && !fresh.length && t.agent_run_status !== "queued" && !(st.job && !st.job.done) && !(isAutoCard(t) && !autoPicked && !producing());
   if (quiet) {
     st.updated_at = nowIso;
     if (!dry) writeJson(stateFile(key), st);
@@ -254,6 +280,7 @@ for (const t of tasks) {
           await pm("pm_add_task_comment", { task: key, body: `**Finál:** ${f.name} (príloha ${f.id}, ${f.duration} s). Na publikovanie presuň kartu do **Naplánované**: Socials ju zaradí do najbližšieho voľného slotu (8:00, 12:00, 20:00) a pošle cez Postiz.` });
         }
         st.stage = cur;
+        if (isAutoCard(t)) await autoMove(key, "Naplánované", "finál je hotový"); // the Socials planner takes it from here
       } else {
         if (!dry) await pm("pm_add_task_comment", { task: key, body: `**E_FINAL:** ${f.why} Karta je späť v Ozvučení.` });
         await moveTo(key, "Ozvučenie");
@@ -363,7 +390,17 @@ for (const t of tasks) {
       st.pending = null;
     }
   }
+  // 4. automatic production: move the card on when its step is done
+  if (isAutoCard(t) && !jobBusy(st) && !st.pending && !st.needScript) {
+    const now3 = cur === "Nápad" ? has : artifacts((await pm("pm_get_task", { task: key })).attachments);
+    const next = autoNext({ cur, stage: st.stage, has: now3, runStatus: t.agent_run_status ?? null, canPick: !autoPicked && !producing() });
+    if (next) {
+      if (cur === "Nápad") autoPicked = true;
+      await autoMove(key, next, { Video: "nový nápad sa vyrába", Ozvučenie: "video je hotové", Hotové: "ozvučenie je hotové" }[next]);
+    }
+  }
+
   st.updated_at = nowIso;
   if (!dry) writeJson(stateFile(key), st);
 }
-console.log(JSON.stringify({ dry, tasks: tasks.length, log }));
+console.log(JSON.stringify({ dry, tasks: tasks.length, auto: auto.on, log }));
