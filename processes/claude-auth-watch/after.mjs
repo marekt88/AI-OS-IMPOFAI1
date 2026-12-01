@@ -55,46 +55,58 @@ if (revoked && !tk.taskKey && !isDry()) {
 }
 if (!isDry()) writeJson(TOKEN_FILE, tk);
 
-// ---- 1b. KAPSA MCP tokens of the runner (30. 11. 2026: a password reset in KAPSA revoked them all, the content
-// pipeline failed silently for 16 h because filing the error needs the same tokens). A rejected token cannot file a
-// KAPSA task, so the alert is a call / e-mail; once per outage plus a reminder every REMIND_H hours.
-const PM_TOKENS = ["CONTENT_PM_TOKEN", "PM_ACTIONS_TOKEN", "PM_MCP_TOKEN", "KAPSA_MCP_TOKEN"];
-const PM_FILE = path.join(STATE_DIR, "kapsa-token-watch.json");
-const pw = readJson(PM_FILE, { bad: [] });
-const bad = [];
-for (const name of PM_TOKENS) {
-  if (!secrets()[name] || isDry()) continue;
-  try {
-    await pmTool("pm_get_current_identity", {}, { tokenEnv: name });
-  } catch (e) {
-    if (/HTTP 401|-32001/.test(String(e.message))) bad.push(name);
-    else console.log(`kapsa token ${name}: check failed (${e.message}), not counted`);
-  }
+// ---- 1b. every key of secrets.env the server depends on (Marek 2026-12-01: "e-mail notifikácia, ak vyprší akýkoľvek
+// token"). 30. 11. 2026 a password reset in KAPSA revoked all KAPSA tokens and the content pipeline failed silently
+// for 16 h (filing the error needs the same tokens). So: a real cheap call per key every run; rejected → e-mail
+// (no KAPSA, no Claude needed), reminder every REMIND_H hours, e-mail again when it works. Network errors don't count.
+const KEY_FILE = path.join(STATE_DIR, "token-watch.json");
+const kw = readJson(KEY_FILE, { bad: {} });
+const kapsaFix = "Na https://kapsa.impofai.com/mcp vytvor nový kľúč (Nové MCP pripojenie) a vlož ho do ~/.aios-runner/secrets.env. KAPSA ruší všetky kľúče pri resete hesla.";
+const httpCheck = async (url, headers) => {
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+  return r.status === 401 || r.status === 403 ? `HTTP ${r.status}` : null;
+};
+const KEYS = [
+  ...["CONTENT_PM_TOKEN", "PM_ACTIONS_TOKEN", "PM_MCP_TOKEN", "KAPSA_MCP_TOKEN"].map((name) => ({
+    name, what: { CONTENT_PM_TOKEN: "výroba videí (board Obsah)", PM_ACTIONS_TOKEN: "procesy s KAPSA, ranný brief", PM_MCP_TOKEN: "hlásenie chýb do AI Bugs", KAPSA_MCP_TOKEN: "procesy s KAPSA" }[name],
+    fix: kapsaFix,
+    check: async () => {
+      try { await pmTool("pm_get_current_identity", {}, { tokenEnv: name }); return null; }
+      catch (e) { return /HTTP 401|-32001/.test(String(e.message)) ? "KAPSA kľúč odmieta (zrušený alebo vypršaný)" : undefined; }
+    },
+  })),
+  { name: SETUP_TOKEN_KEY, what: "trvalé prihlásenie Claude (všetky AI procesy)", fix: "Na serveri spusti `claude setup-token` a nový token vlož do ~/.aios-runner/secrets.env ako CLAUDE_SETUP_TOKEN=...",
+    check: async () => { const r = setupTokenRevoked(); return r ? `Anthropic token odmieta (${r.reason})` : null; } },
+  { name: "ELEVENLABS_API_KEY", what: "hlasový asistent, ozvučenie videí", fix: "V ElevenLabs (Settings → API Keys) vytvor nový kľúč a vlož ho do ~/.aios-runner/secrets.env ako ELEVENLABS_API_KEY=...",
+    check: () => httpCheck("https://api.elevenlabs.io/v1/user", { "xi-api-key": secrets().ELEVENLABS_API_KEY }) },
+  { name: "APIFY_TOKEN", what: "sťahovanie shorts a komentárov konkurencie", fix: "V Apify (Settings → API & Integrations) skopíruj token a vlož ho do ~/.aios-runner/secrets.env ako APIFY_TOKEN=...",
+    check: () => httpCheck("https://api.apify.com/v2/users/me", { authorization: `Bearer ${secrets().APIFY_TOKEN}` }) },
+];
+const nowBad = {};
+for (const k of KEYS) {
+  if (!secrets()[k.name] || isDry()) continue;
+  const res = await k.check().catch(() => undefined);
+  if (res) nowBad[k.name] = { reason: res, since: kw.bad?.[k.name]?.since ?? now.toISOString() };
 }
-if (bad.length) {
-  pw.since ??= now.toISOString();
-  console.log(`KAPSA tokens rejected since ${pw.since}: ${bad.join(", ")}`);
-  const dueCall = !pw.lastAlertAt || now - Date.parse(pw.lastAlertAt) >= REMIND_H * 3600_000 || bad.join() !== (pw.bad ?? []).join();
-  const g = CALLS_ENABLED ? callGuard({ kind: "alert", now }) : { allowed: true };
-  if (dueCall && g.allowed && !isDry()) {
-    const fixPm = `Na kapsa.impofai.com/mcp vytvor nové kľúče a vlož ich do ~/.aios-runner/secrets.env namiesto: ${bad.join(", ")}. Kľúče zrušil pravdepodobne reset hesla v KAPSA.`;
-    const r = await placeCallAndWait(
-      {
-        first_message: "KAPSA odmieta kľúče servera, výroba videí a ďalšie procesy nebežia.",
-        call_instructions: "Povedz Marekovi stručne, že KAPSA odmieta prístupové kľúče servera, preto nebeží výroba videí ani ďalšie procesy. Povedz, ako to opraviť (call_content). Nič iné neponúkaj a po potvrdení hovor ukonči.",
-        call_content: fixPm,
-        call_details: `Od ${pw.since}. Odmietnuté: ${bad.join(", ")}`,
-      },
-      { runDir: process.env.RUN_DIR, kind: "alert" },
-    ).catch((e) => (console.log(`kapsa token alert failed: ${e.message}`), null));
-    if (r && !r.dryRun && (r.emailed || r.answered || r.attempts?.length)) pw.lastAlertAt = now.toISOString();
-  }
-  pw.bad = bad;
-} else if (pw.since) {
-  console.log(`KAPSA tokens ok again (down since ${pw.since})`);
-  Object.assign(pw, { bad: [], since: null, lastAlertAt: null });
-} else console.log("KAPSA tokens ok");
-if (!isDry()) writeJson(PM_FILE, pw);
+const newly = Object.keys(nowBad).filter((n) => !kw.bad?.[n]);
+const fixed = Object.keys(kw.bad ?? {}).filter((n) => !nowBad[n]);
+const remind = Object.keys(nowBad).length && kw.lastMailAt && now - Date.parse(kw.lastMailAt) >= REMIND_H * 3600_000;
+if (!isDry() && (newly.length || remind || (Object.keys(nowBad).length && !kw.lastMailAt))) {
+  const { sendMail } = await import("../../runner/mail.mjs");
+  const lines = Object.entries(nowBad).map(([n, b]) => { const k = KEYS.find((x) => x.name === n); return `• ${n} (${k.what})\n  Od: ${b.since}\n  Dôvod: ${b.reason}\n  Oprava: ${k.fix}`; });
+  const r = await sendMail({ subject: `UPOZORNENIE: nefunguje kľúč na serveri (${Object.keys(nowBad).join(", ")})`, text: `Tieto kľúče servera prestali fungovať, procesy, ktoré ich používajú, stoja:\n\n${lines.join("\n\n")}\n\nPo oprave príde e-mail, že už funguje (kontrola každých 10 minút).` }).catch((e) => ({ sent: false, reason: e.message }));
+  console.log(`token alert mail: ${r.sent ? "sent" : r.reason}`);
+  if (r.sent) kw.lastMailAt = now.toISOString();
+}
+if (!isDry() && fixed.length) {
+  const { sendMail } = await import("../../runner/mail.mjs");
+  const r = await sendMail({ subject: `OK: kľúč na serveri znova funguje (${fixed.join(", ")})`, text: `Znova funguje: ${fixed.join(", ")}.${Object.keys(nowBad).length ? `\nStále nefunguje: ${Object.keys(nowBad).join(", ")}.` : ""}` }).catch((e) => ({ sent: false, reason: e.message }));
+  console.log(`token recovered mail: ${r.sent ? "sent" : r.reason}`);
+}
+if (!Object.keys(nowBad).length) kw.lastMailAt = null;
+kw.bad = nowBad;
+console.log(Object.keys(nowBad).length ? `keys rejected: ${Object.keys(nowBad).join(", ")}` : "all keys ok");
+if (!isDry()) writeJson(KEY_FILE, kw);
 
 // ---- 2. the interactive login (fallback, and morning-brief with Gmail/Calendar/Fireflies)
 const auth = checkAuth();
