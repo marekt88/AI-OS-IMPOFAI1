@@ -55,6 +55,47 @@ if (revoked && !tk.taskKey && !isDry()) {
 }
 if (!isDry()) writeJson(TOKEN_FILE, tk);
 
+// ---- 1b. KAPSA MCP tokens of the runner (30. 11. 2026: a password reset in KAPSA revoked them all, the content
+// pipeline failed silently for 16 h because filing the error needs the same tokens). A rejected token cannot file a
+// KAPSA task, so the alert is a call / e-mail; once per outage plus a reminder every REMIND_H hours.
+const PM_TOKENS = ["CONTENT_PM_TOKEN", "PM_ACTIONS_TOKEN", "PM_MCP_TOKEN", "KAPSA_MCP_TOKEN"];
+const PM_FILE = path.join(STATE_DIR, "kapsa-token-watch.json");
+const pw = readJson(PM_FILE, { bad: [] });
+const bad = [];
+for (const name of PM_TOKENS) {
+  if (!secrets()[name] || isDry()) continue;
+  try {
+    await pmTool("pm_get_current_identity", {}, { tokenEnv: name });
+  } catch (e) {
+    if (/HTTP 401|-32001/.test(String(e.message))) bad.push(name);
+    else console.log(`kapsa token ${name}: check failed (${e.message}), not counted`);
+  }
+}
+if (bad.length) {
+  pw.since ??= now.toISOString();
+  console.log(`KAPSA tokens rejected since ${pw.since}: ${bad.join(", ")}`);
+  const dueCall = !pw.lastAlertAt || now - Date.parse(pw.lastAlertAt) >= REMIND_H * 3600_000 || bad.join() !== (pw.bad ?? []).join();
+  const g = CALLS_ENABLED ? callGuard({ kind: "alert", now }) : { allowed: true };
+  if (dueCall && g.allowed && !isDry()) {
+    const fixPm = `Na kapsa.impofai.com/mcp vytvor nové kľúče a vlož ich do ~/.aios-runner/secrets.env namiesto: ${bad.join(", ")}. Kľúče zrušil pravdepodobne reset hesla v KAPSA.`;
+    const r = await placeCallAndWait(
+      {
+        first_message: "KAPSA odmieta kľúče servera, výroba videí a ďalšie procesy nebežia.",
+        call_instructions: "Povedz Marekovi stručne, že KAPSA odmieta prístupové kľúče servera, preto nebeží výroba videí ani ďalšie procesy. Povedz, ako to opraviť (call_content). Nič iné neponúkaj a po potvrdení hovor ukonči.",
+        call_content: fixPm,
+        call_details: `Od ${pw.since}. Odmietnuté: ${bad.join(", ")}`,
+      },
+      { runDir: process.env.RUN_DIR, kind: "alert" },
+    ).catch((e) => (console.log(`kapsa token alert failed: ${e.message}`), null));
+    if (r && !r.dryRun && (r.emailed || r.answered || r.attempts?.length)) pw.lastAlertAt = now.toISOString();
+  }
+  pw.bad = bad;
+} else if (pw.since) {
+  console.log(`KAPSA tokens ok again (down since ${pw.since})`);
+  Object.assign(pw, { bad: [], since: null, lastAlertAt: null });
+} else console.log("KAPSA tokens ok");
+if (!isDry()) writeJson(PM_FILE, pw);
+
 // ---- 2. the interactive login (fallback, and morning-brief with Gmail/Calendar/Fireflies)
 const auth = checkAuth();
 const fix = secrets()[SETUP_TOKEN_KEY]
