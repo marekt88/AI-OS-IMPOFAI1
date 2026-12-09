@@ -154,7 +154,8 @@ async function finalize(key) {
 // produced at a time. Off (default) or older ideas: a person moves the cards.
 let auto = { on: false, since: null };
 try {
-  const a = await pm("pm_get_content_automation", { response_format: "json" });
+  // the Obsah-only token no longer gets the Socials tools (KAPSA cb13b86): the switch is read with the full token (Marek 2026-12-09)
+  const a = await pmTool("pm_get_content_automation", { response_format: "json" }, { tokenEnv: "PM_ACTIONS_TOKEN" });
   auto = { on: a?.auto_produce === true, since: a?.auto_produce_since ?? null };
 } catch (e) {
   log.push(`automation switch unreadable: ${String(e.message).slice(0, 100)}`);
