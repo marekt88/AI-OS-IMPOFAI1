@@ -58,7 +58,7 @@ function resources() {
   const mem = Object.fromEntries(fs.readFileSync("/proc/meminfo", "utf8").split("\n").filter(Boolean).map((l) => [l.split(":")[0], Number(l.split(/\s+/)[1])]));
   return resourceGate({ diskFreeGb: (st.bavail * st.bsize) / 1e9, memAvailableMb: Math.round(mem.MemAvailable / 1024), swapFreeMb: Math.round(mem.SwapFree / 1024) });
 }
-function gate(job) {
+function gate(job, key) {
   const proc = { VIDEO_JOB: "content-video", VIDEO_REVISION: "content-video", AUDIO_JOB: "content-audio", AUDIO_REVISION: "content-audio" }[job];
   const checks = [processReady(proc)];
   checks.push(ffmpegReady());
@@ -67,6 +67,8 @@ function gate(job) {
   // one heavy job at a time on the whole server (render + Chrome in Docker); the others wait in the queue
   const other = heavyRunning();
   if (other) return { ok: false, code: "E_BUSY", why: `beží iný ťažký job (${other}), toto video je v poradí` };
+  const first = tasks.find((x) => x.key !== key && expressInWork(x));
+  if (first && !isExpress(tasks.find((x) => x.key === key))) return { ok: false, code: "E_BUSY", why: `prednosť má urgentné video (${first.key}), toto video je v poradí` };
   const r = resources();
   return r.ok ? { ok: true, proc } : r;
 }
@@ -116,7 +118,7 @@ async function moveTo(task, stage) {
   if (!dry) await pm("pm_update_task_status", { task, custom_status: stage });
 }
 function start(task, st, job, input) {
-  const proc = SCRIPT_JOBS.has(job) ? "content-scenare" : gate(job).proc;
+  const proc = SCRIPT_JOBS.has(job) ? "content-scenare" : gate(job, task).proc;
   log.push(`${task}: spawn ${proc} (${job})`);
   if (!dry) spawnProcess(proc, input, { label: `${job.toLowerCase()}-${task}` });
   st.job = { kind: job, started_at: nowIso, input_comment_ids: input.comments?.map((c) => c.id) ?? [] };
@@ -173,6 +175,11 @@ try {
   log.push(`automation switch unreadable: ${String(e.message).slice(0, 100)}`);
 }
 const isAutoCard = (t) => auto.on && !!auto.since && Date.parse(t.created_at) >= Date.parse(auto.since);
+// express card (Marek 2026-12-15, Skydive): priority "urgent" = its video and audio go before all others and, once a
+// person put it into Video, it moves on by itself up to Naplánované
+const isExpress = (t) => t?.priority === "urgent";
+const expressInWork = (t) => isExpress(t) && ["Video", "Ozvučenie"].includes(stageOf(t)) && t.agent_run_status !== "failed";
+const movesItself = (t) => isAutoCard(t) || isExpress(t);
 let autoPicked = false;
 async function autoMove(task, stage, why) {
   try {
@@ -193,6 +200,7 @@ for (let offset = 0; ; ) {
   if (!page.has_more || !page.next_offset) break;
   offset = page.next_offset;
 }
+tasks.sort((a, b) => Number(isExpress(b)) - Number(isExpress(a))); // express first, the rest in board order
 // foolproof: a card the pipeline knows that sits in Naplánované/Publikované without a final goes back where it belongs
 const POST_STAGES = ["Naplánované", "Publikované"];
 const posted = await pm("pm_list_tasks", { task_list: cfg.kanban_list, custom_status: POST_STAGES, limit: 100 });
@@ -317,14 +325,14 @@ for (const t of tasks) {
           await pm("pm_add_task_comment", { task: key, body: `**Finál:** ${f.name} (príloha ${f.id}, ${f.duration} s). Na publikovanie presuň kartu do **Naplánované**: Socials ju zaradí do najbližšieho voľného slotu (8:00, 12:00, 20:00) a pošle cez Postiz.` });
         }
         st.stage = cur;
-        if (isAutoCard(t)) await autoMove(key, "Naplánované", "finál je hotový"); // the Socials planner takes it from here
+        if (movesItself(t)) await autoMove(key, "Naplánované", "finál je hotový"); // the Socials planner takes it from here
       } else {
         if (!dry) await pm("pm_add_task_comment", { task: key, body: `**E_FINAL:** ${f.why} Karta je späť v Ozvučení.` });
         await moveTo(key, "Ozvučenie");
         st.stage = "Ozvučenie";
       }
     } else {
-      const g = gate(tr.job);
+      const g = gate(tr.job, key);
       if (!g.ok) {
         await comment(key, st, `${tr.job}:${g.code}:${g.why}`, `**${tr.job} čaká (${g.code}):** ${g.why}. Spustí sa samo, keď to bude vyriešené.`);
         await agentRun(key, "queued");
@@ -367,7 +375,7 @@ for (const t of tasks) {
         st.cursor = fresh[fresh.length - 1].id; // comments written during the run start exactly one more revision
       }
     } else if (job) {
-      const g = gate(job);
+      const g = gate(job, key);
       if (!g.ok) await comment(key, st, `${job}:${g.code}:${g.why}`, `**${job} čaká (${g.code}):** ${g.why}. Tvoje zmeny si pamätám a spustím ich, keď to bude vyriešené.`);
       else if (!jobBusy(st)) {
         start(key, st, job, { mode: "revision", task: key, stage: cur, comments: payload });
@@ -416,7 +424,7 @@ for (const t of tasks) {
     }
   }
   if (st.pending && !jobBusy(st) && (st.pending !== "VIDEO_JOB" || has.script)) {
-    const g = gate(st.pending);
+    const g = gate(st.pending, key);
     if (!g.ok) {
       await comment(key, st, `${st.pending}:${g.code}:${g.why}`, `**${st.pending === "VIDEO_JOB" ? "Video" : st.pending} čaká v poradí (${g.code}):** ${g.why}. Spustí sa samo.`);
       if (t.agent_run_status !== "queued") await agentRun(key, "queued"); // "v poradí", not "na kontrolu"
@@ -428,9 +436,9 @@ for (const t of tasks) {
     }
   }
   // 4. automatic production: move the card on when its step is done
-  if (isAutoCard(t) && !jobBusy(st) && !st.pending && !st.needScript) {
+  if (movesItself(t) && !jobBusy(st) && !st.pending && !st.needScript) {
     const now3 = cur === "Nápad" ? has : artifacts((await pm("pm_get_task", { task: key })).attachments);
-    const next = autoNext({ cur, stage: st.stage, has: now3, runStatus: t.agent_run_status ?? null, canPick: !autoPicked && !producing() });
+    const next = autoNext({ cur, stage: st.stage, has: now3, runStatus: t.agent_run_status ?? null, canPick: isAutoCard(t) && !autoPicked && !producing() });
     if (next) {
       if (cur === "Nápad") autoPicked = true;
       await autoMove(key, next, { Video: "nový nápad sa vyrába", Ozvučenie: "video je hotové", Hotové: "ozvučenie je hotové" }[next]);
