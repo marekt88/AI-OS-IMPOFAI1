@@ -318,6 +318,15 @@ export function toolsFor(p, dryRun) {
   return { allowed, require };
 }
 const AUTH_PATTERNS = /(needs? (re-?)?authentication|not authenticated|unauthori[sz]ed|invalid[_ ]token|token (has )?expired|login expired|please run \/login|authentication required|401\b)/i;
+/**
+ * A login/token problem of a run, or null. Only connector (mcp__*) errors count: the output of Bash, Read… is any text
+ * (2026-12-08 a file listing matched "401" and a finished video was thrown away).
+ */
+export function findAuthError(out) {
+  const tool = (out?.toolErrors ?? []).find((e) => String(e.tool).startsWith("mcp__") && AUTH_PATTERNS.test(e.text));
+  if (tool) return tool;
+  return out?.result?.is_error && AUTH_PATTERNS.test(out.result.result ?? "") ? { tool: "claude", text: out.result.result } : null;
+}
 
 // ---------- transient `claude -p` failures (retried inside one run) ----------
 // 2026-10-18: "Failed to refresh OAuth token: another Claude Code process is refreshing it…" came back as
@@ -596,7 +605,7 @@ export async function runProcess(p, { manual = false, slot = null, noDeliverWait
       log.steps.claude = { ms: msTotal, attempts: attempts.length, exitCode: out.exitCode, timedOut: out.timedOut, turns: out.result?.num_turns ?? null,
         subtype: out.result?.subtype ?? null, toolCalls: out.toolCalls, toolErrors: out.toolErrors.map((e) => ({ tool: e.tool, text: redact(e.text).slice(0, 500) })) };
       if (out.timedOut) throw new RunError("timeout", `claude -p exceeded ${p.timeoutMin} min`);
-      const authErr = out.toolErrors.find((e) => AUTH_PATTERNS.test(e.text)) || (AUTH_PATTERNS.test(out.result?.result ?? "") && out.result?.is_error ? { tool: "claude", text: out.result.result } : null);
+      const authErr = findAuthError(out);
       if (authErr) throw new RunError("mcp-auth", `login/token problem in ${authErr.tool}: ${redact(authErr.text).slice(0, 300)}`);
       if (!out.result) throw new RunError("no-result", `claude -p ended without a result (exit ${out.exitCode}): ${redact(out.stderr).slice(-500)}`);
       if (out.result.subtype !== "success" || out.result.is_error) {

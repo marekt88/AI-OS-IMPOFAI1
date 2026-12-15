@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { hasSecret, pmTool } from "../../runner/pm.mjs";
 import { spawnProcess } from "../../runner/spawn.mjs";
 import { isDry, readJson, ROOT, writeJson } from "../_lib/zdroje.mjs";
-import { artifacts, autoNext, backStage, commentJob, humanComments, LEGACY_STAGE, resourceGate, stageOf, STAGES, transition } from "./lib.mjs";
+import { artifacts, autoNext, backStage, commentJob, deadJob, humanComments, LEGACY_STAGE, resourceGate, stageOf, STAGES, transition } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const dry = isDry();
@@ -28,7 +28,7 @@ const nowIso = new Date().toISOString();
 const cfg = readJson(path.join(ROOT, "config", "content.json"), {});
 const tokenEnv = cfg.token_env || "CONTENT_PM_TOKEN";
 const STATE_DIR = path.join(ROOT, "state", "pipeline");
-const JOB_STALE_MIN = 150; // a job without news for this long is considered dead (video timeout is 90 min)
+const JOB_STALE_MIN = 150; // a job without news for this long is considered dead (video timeout is 120 min + 15 min upload)
 const HEAVY = new Set(["VIDEO_JOB", "VIDEO_REVISION", "AUDIO_JOB", "AUDIO_REVISION"]);
 if (!hasSecret(tokenEnv)) throw new Error(`${tokenEnv} chýba v ~/.aios-runner/secrets.env`);
 
@@ -79,6 +79,18 @@ function runningOf(kinds) {
   return null;
 }
 const heavyRunning = () => runningOf(HEAVY);
+/** The runner log of a heavy job (newest run of its process for this card since the job started), or null. */
+function runOf(key, job) {
+  const dir = path.join(os.homedir(), ".aios-runner", "runs", /AUDIO/.test(job.kind) ? "content-audio" : "content-video");
+  if (!fs.existsSync(dir)) return null;
+  for (const d of fs.readdirSync(dir).sort().reverse()) {
+    const run = readJson(path.join(dir, d, "run.json"), null);
+    if (!run?.startedAt) continue;
+    if (Date.parse(run.startedAt) < Date.parse(job.started_at)) return null;
+    if (readJson(path.join(dir, d, "input.json"), {}).task === key) return run;
+  }
+  return null;
+}
 
 // ---------- helpers ----------
 const stateFile = (key) => path.join(STATE_DIR, `${key}.json`);
@@ -217,6 +229,30 @@ for (const t of tasks) {
 
   // finished jobs: the job process sets the agent run itself (needs_review / failed)
   if (st.job && !st.job.done && ["needs_review", "failed", null].includes(t.agent_run_status) && Date.now() - Date.parse(st.job.started_at) > 60_000) st.job.done = nowIso;
+
+  // a heavy job that died without its after-step: a new video is repeated once, then the card shows the failure
+  if (st.job?.done && t.agent_run_status === "needs_review") delete st.deadRetried;
+  if (st.job && HEAVY.has(st.job.kind) && st.stage === cur) {
+    const ageMin = (Date.now() - Date.parse(st.job.started_at)) / 60_000;
+    const dead = deadJob({ job: st.job, runStatus: t.agent_run_status, run: ageMin > 2 ? runOf(key, st.job) : null, ageMin, staleMin: JOB_STALE_MIN, retried: !!st.deadRetried });
+    if (dead) {
+      log.push(`${key}: ${st.job.kind} dead (${dead.why}) -> ${dead.action}`);
+      const what = /VIDEO/.test(st.job.kind) ? "Video" : "Ozvučenie";
+      st.job.done = nowIso;
+      if (dead.action === "retry") {
+        st.deadRetried = true;
+        st.pending = st.job.kind; // section 3 starts it when the server is free
+        await comment(key, st, `DEAD:${st.job.started_at}`, `**Video sa nedokončilo:** ${dead.why}. Skúsim ho ešte raz, spustí sa samo.`);
+        await agentRun(key, "queued");
+        t.agent_run_status = "queued";
+      } else {
+        delete st.deadRetried;
+        await comment(key, st, `DEAD:${st.job.started_at}`, `**${what} sa nepodarilo:** ${dead.why}. Napíš „skús znova“ do komentára a spustí sa znova.`);
+        await agentRun(key, "failed");
+        t.agent_run_status = "failed";
+      }
+    }
+  }
 
   // comments (cursor first, so a first-seen task does not react to its history)
   const act = await pm("pm_list_task_activity", { task: key, kind: "comments", order: "asc", limit: 100 });

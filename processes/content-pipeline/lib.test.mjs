@@ -1,7 +1,7 @@
 // node --test processes/content-pipeline/lib.test.mjs (no network)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { artifacts, autoNext, backStage, commentJob, humanComments, resourceGate, stageOf, transition } from "./lib.mjs";
+import { artifacts, autoNext, backStage, commentJob, deadJob, humanComments, resourceGate, stageOf, transition } from "./lib.mjs";
 
 test("stageOf: custom status of the list", () => {
   assert.equal(stageOf({ custom_status: { name: "Video" } }), "Video");
@@ -78,4 +78,20 @@ test("automatic production moves a card on only when its step is done", () => {
   assert.equal(autoNext({ cur: "Video", stage: "Video", has: { video: true }, runStatus: "needs_review" }), "Ozvučenie");
   assert.equal(autoNext({ cur: "Ozvučenie", stage: "Ozvučenie", has: { video: true, final: true }, runStatus: "needs_review" }), "Hotové");
   assert.equal(autoNext({ cur: "Video", stage: "Nápad", has: { video: true }, runStatus: "needs_review" }), null);
+});
+
+test("deadJob: a job whose process died is repeated once, then fails", () => {
+  const job = { kind: "VIDEO_JOB", started_at: "2026-12-08T18:45:02Z" };
+  const base = { job, runStatus: "running", ageMin: 30, staleMin: 150 };
+  assert.equal(deadJob(base), null); // still running
+  assert.equal(deadJob({ ...base, run: { startedAt: "x", ok: false } }), null); // no finishedAt yet
+  assert.equal(deadJob({ ...base, run: { finishedAt: "x", ok: true } }), null);
+  assert.equal(deadJob({ ...base, ageMin: 999, runStatus: "needs_review" }), null);
+  assert.equal(deadJob({ ...base, ageMin: 999, job: { ...job, done: "x" } }), null);
+  const run = { finishedAt: "x", ok: false, error: { kind: "timeout" } };
+  assert.deepEqual(deadJob({ ...base, run }), { action: "retry", why: "prekročilo časový limit" });
+  assert.equal(deadJob({ ...base, run, retried: true }).action, "fail");
+  assert.equal(deadJob({ ...base, ageMin: 999 }).action, "retry"); // no log found, stale
+  assert.equal(deadJob({ ...base, run, job: { ...job, kind: "VIDEO_REVISION" } }).action, "fail");
+  assert.equal(deadJob({ ...base, run, job: { ...job, kind: "AUDIO_JOB" } }).action, "fail");
 });

@@ -110,3 +110,18 @@ export function resourceGate({ diskFreeGb, memAvailableMb, swapFreeMb }, t = { d
   if (swapFreeMb < t.swap) return { ok: false, code: "E_RAM", why: `voľný swap ${swapFreeMb} MB < ${t.swap} MB` };
   return { ok: true };
 }
+
+/**
+ * A heavy job whose process died before its after-step (timeout, kill, no result): the card would say "running" forever
+ * (Marek 2026-12-15, four videos). `run` = the job's runner log ({ finishedAt, ok, error }) or null when not found.
+ * Returns null (alive or over) or { action: "retry" | "fail", why }. A new video is repeated once by itself; a revision
+ * (its comments are consumed) and audio (ElevenLabs credits) wait for a person.
+ */
+export function deadJob({ job, runStatus, run = null, ageMin, staleMin, retried = false }) {
+  if (!job || job.done || runStatus !== "running") return null;
+  const ended = !!run?.finishedAt && !run.ok;
+  if (!ended && ageMin < staleMin) return null;
+  const kind = run?.error?.kind;
+  const why = kind === "timeout" ? "prekročilo časový limit" : kind ? `proces spadol (${kind})` : "proces skončil bez výsledku";
+  return { action: job.kind === "VIDEO_JOB" && !retried ? "retry" : "fail", why };
+}
